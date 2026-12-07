@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -56,6 +57,25 @@ KOKORO_VOICES_URL = (
 )
 
 OLLAMA_MODELS = ("qwen2.5:3b", "moondream")
+
+# Llama.cpp GGUF models for local inference
+LLAMA_CPP_MODELS_DIR = ROOT / "models"
+LLAMA_CPP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+# LFM3-Omni-2B (2.17B omni model, not gated — no HF token needed)
+# Recommended for BayanAi: smaller, faster, Arabic + multilingual
+LFM3_OMNI_PATH = LLAMA_CPP_MODELS_DIR / "lfm3-omni-2b-q4_k_m.gguf"
+LFM3_OMNI_URL = (
+    "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/"
+    "LFM3-Omni-2B-Q4_K_M.gguf"
+)
+
+# LFM-3B (3B, gated on HuggingFace — requires HF token with license acceptance)
+LFM_GGUF_PATH = LLAMA_CPP_MODELS_DIR / "lfm-3b-q4_k_m.gguf"
+LFM_GGUF_URL = (
+    "https://huggingface.co/liquid-ai/LFM-3B-GGUF/resolve/main/"
+    "lfm-3b-q4_k_m.gguf"
+)
 
 
 def log(msg: str) -> None:
@@ -100,21 +120,66 @@ def pip_install(py: Path) -> None:
     )
 
 
-def download_file(url: str, dest: Path, label: str | None = None) -> None:
+def download_file(
+    url: str,
+    dest: Path,
+    label: str | None = None,
+    *,
+    min_size: int = 0,
+    magic: bytes | None = None,
+    require_binary: bool = False,
+    token: str | None = None,
+) -> None:
+    """
+    Download url to dest with integrity validation.
+
+    min_size: reject files smaller than this (bytes).
+    magic: required first bytes of the file (e.g. b"GGUF" for GGUF models).
+    require_binary: refuse HTML responses (catches auth/404 error pages).
+    token: optional Bearer token (HuggingFace) sent as an Authorization header.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     name = label or dest.name
-    if dest.is_file() and dest.stat().st_size > 0:
-        log(f"Already present: {name}")
-        return
+
+    def _validate(path: Path, content_type: str | None = None) -> str | None:
+        """Return an error message if the file is invalid, else None."""
+        if not path.is_file():
+            return "missing file"
+        size = path.stat().st_size
+        if min_size and size < min_size:
+            return f"too small ({size} bytes, expected > {min_size} bytes)"
+        if require_binary and content_type and "text/html" in content_type.lower():
+            return f"downloaded HTML page instead of a binary file ({content_type})"
+        if magic:
+            with open(path, "rb") as f:
+                if f.read(len(magic)) != magic:
+                    return f"bad file magic (expected {magic!r})"
+        return None
+
+    # Re-validate files already on disk (catches partial/corrupt leftovers)
+    if dest.is_file():
+        err = _validate(dest)
+        if err is None:
+            log(f"Already present: {name}")
+            return
+        log(f"Existing file {name} failed validation ({err}); re-downloading ...")
+        dest.unlink()
 
     log(f"Downloading {name} ...")
     tmp = dest.with_suffix(dest.suffix + ".partial")
+    content_type = None
     try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "BayanAi-setup/1.0"},
-        )
+        headers = {"User-Agent": "BayanAi-setup/1.0"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=600) as resp, open(tmp, "wb") as out:
+            content_type = resp.headers.get("Content-Type")
+            if require_binary and content_type and "text/html" in content_type.lower():
+                raise RuntimeError(
+                    f"server returned HTML ({content_type}) instead of a binary file "
+                    f"(check network / HuggingFace access — you may need --hf-token)"
+                )
             total = resp.headers.get("Content-Length")
             total_i = int(total) if total and total.isdigit() else None
             done = 0
@@ -132,7 +197,22 @@ def download_file(url: str, dest: Path, label: str | None = None) -> None:
                         log(f"  {name}: {pct}%")
                         last_pct = pct
         tmp.replace(dest)
+        err = _validate(dest, content_type)
+        if err:
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(f"Downloaded {name} failed validation: {err}")
         log(f"Saved {name} ({dest.stat().st_size // (1024 * 1024)} MB)")
+    except urllib.error.HTTPError as e:
+        if tmp.is_file():
+            tmp.unlink(missing_ok=True)
+        body = ""
+        try:
+            body = e.read(300).decode("utf-8", "replace")
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"HTTP {e.code} downloading {name}: {e.reason}. {body.strip()}"
+        )
     except Exception:
         if tmp.is_file():
             tmp.unlink(missing_ok=True)
@@ -259,6 +339,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-run pip install even if setup marker exists",
     )
+    p.add_argument(
+        "--hf-token",
+        default=os.environ.get("HF_TOKEN", ""),
+        help="HuggingFace Bearer token for gated models (e.g. LFM-3B GGUF). "
+             "Also reads from HF_TOKEN env var.",
+    )
     return p.parse_args()
 
 
@@ -293,6 +379,47 @@ def main() -> int:
 
     if not args.skip_ollama:
         ensure_ollama()
+
+    # Download Llama.cpp GGUF model if using llamacpp backend
+    try:
+        import json as _json
+        _cfg_path = ROOT / "config.json"
+        if _cfg_path.is_file():
+            _cfg = _json.loads(_cfg_path.read_text(encoding="utf-8"))
+            if _cfg.get("llm_backend", "ollama") == "llamacpp":
+                model_path = _cfg.get("llamacpp_model_path", "")
+                hf_token = args.hf_token or None
+
+                # Pick the right GGUF URL based on configured model path
+                if "lfm3-omni" in model_path:
+                    download_file(
+                        LFM3_OMNI_URL,
+                        LLAMA_CPP_MODELS_DIR / "lfm3-omni-2b-q4_k_m.gguf",
+                        "LFM3-Omni-2B-Q4_K_M.gguf",
+                        min_size=1024 * 1024,
+                        magic=b"GGUF",
+                        require_binary=True,
+                    )
+                    log(f"  -> Set config.json 'llamacpp_model_path' to: {LLAMA_CPP_MODELS_DIR / 'lfm3-omni-2b-q4_k_m.gguf'}")
+                elif "lfm-3b" in model_path:
+                    download_file(
+                        LFM_GGUF_URL,
+                        LFM_GGUF_PATH,
+                        "lfm-3b-q4_k_m.gguf",
+                        min_size=1024 * 1024,
+                        magic=b"GGUF",
+                        require_binary=True,
+                        token=hf_token,
+                    )
+                    log(f"  -> LFM-3B is gated. If download fails, get a token at https://huggingface.co/settings/tokens")
+                    log(f"     and pass it:  python setup_env.py --hf-token <TOKEN>")
+                else:
+                    log(f"  -> Unknown llamacpp model path in config: {model_path}")
+                    log(f"     Set 'llamacpp_model_path' to a GGUF file and re-run setup.")
+    except Exception as _e:
+        log(f"GGUF download skipped/failed: {_e}")
+        log(f"  -> To use llamacpp, download the GGUF model manually to your models/ folder")
+        log(f"     -> Otherwise set config.json 'llm_backend' to 'ollama' (Ollama models are already pulled).")
 
     write_marker()
     log("Setup complete.")

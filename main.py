@@ -15,6 +15,7 @@ from ddgs import DDGS
 # Audio & AI Imports
 import sounddevice as sd
 import ollama
+from llm_engine import LLMEngine
 # vosk / kokoro_onnx are lazy-imported when those engines are selected
 
 # Vision Imports (gi/PyGObject is lazy inside vision_engine — safe on Windows/macOS)
@@ -72,6 +73,9 @@ if os.path.exists(config_path):
         print(f"[CONFIG] Loaded config from {config_path}")
     except Exception as e:
         print(f"[CONFIG Warning] Error loading config.json: {e}")
+
+# Initialize LLM engine (llama.cpp or ollama)
+llm_engine = LLMEngine(CONFIG)
 
 if "--both" in sys.argv or "-b" in sys.argv:
     CONFIG["mode"] = "both"  # GUI window + terminal stdin
@@ -889,13 +893,11 @@ def stream_llm_to_tts(system_msg, user_content):
         "top_p": 0.9,
         "repeat_penalty": 1.1,
     }
-    stream_response = ollama.chat(
-        model=CONFIG["llm_model"],
+    stream_response = llm_engine.chat_stream(
         messages=[
             {"role": "system", "content": system_msg},
             {"role": "user", "content": user_content},
         ],
-        stream=True,
         options=opts,
     )
 
@@ -904,12 +906,11 @@ def stream_llm_to_tts(system_msg, user_content):
     think_filter = ThinkBlockFilter()
     printed_think = False
 
-    for chunk in stream_response:
+    for token in stream_response:
         if interrupt_flag:
             print("\n[Thought Process Terminated]")
             break
 
-        token = chunk["message"]["content"]
         full_ai_response += token
 
         # Show when model is reasoning (console only; not spoken)
@@ -1068,7 +1069,8 @@ def process_and_respond(command):
 
         # --- ROUTE 3: WEB SEARCH ---
         elif needs_web_search(command_lower, command):
-            print("Routing to Ollama (Web Search Augmented)...")
+            _llm_name = "Ollama" if llm_engine.backend == "ollama" else "llama.cpp"
+            print(f"Routing to {_llm_name} (Web Search Augmented)...")
             query_to_search = clean_search_query(command)
             web_context = search_internet(query_to_search)
 
@@ -1097,7 +1099,8 @@ def process_and_respond(command):
 
         # --- ROUTE 4: STANDARD LLM ---
         else:
-            print("Routing to Ollama (Logical Reasoning - STREAMING)...")
+            _llm_name = "Ollama" if llm_engine.backend == "ollama" else "llama.cpp"
+            print(f"Routing to {_llm_name} (Logical Reasoning - STREAMING)...")
             memory_context = ""
             if memory_mgr:
                 memory_context = memory_mgr.retrieve_context(command)
@@ -1121,9 +1124,15 @@ def process_and_respond(command):
                 signals.chat_log_append.emit("AI", full_ai_response)
 
     except Exception as e:
-        print(f"\n[SENSORY ERROR]: {str(e)}")
-        err = "المعذرة، حساساتي حالياً متعطلة." if is_arabic_language() else \
-              "I am sorry, but my optical or data sensors are currently blocked."
+        import traceback
+        print(f"\n[ERROR] {type(e).__name__}: {e}")
+        traceback.print_exc()
+        # A model/LLM failure is not "sensors disabled" — reply honestly in the user's language.
+        err = (
+            "آسف، أواجه مشكلة في الاستجابة الآن. حاول مرة أخرى بعد قليل."
+            if is_arabic_language()
+            else "I am sorry, I am having trouble responding right now. Please try again in a moment."
+        )
         tts_queue.put(err)
         tts_queue.put("<END_OF_RESPONSE>")
     finally:

@@ -1,7 +1,12 @@
 {
     "mode": "gui",
     "language": "auto",
+    "llm_backend": "llamacpp",
     "llm_model": "qwen2.5:3b",
+    "llamacpp_model_path": "./models/lfm3-omni-2b-q4_k_m.gguf",
+    "llamacpp_n_ctx": 2048,
+    "llamacpp_n_threads": 2,
+    "llamacpp_n_gpu_layers": 0,
     "vision_model": "moondream",
     "tts_engine": "piper",
     "arabic_tts_engine": "edge-tts",

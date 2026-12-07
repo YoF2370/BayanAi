@@ -37,3 +37,6 @@ piper_voices/*.onnx
 model/
 model_ar/
 *.zip
+models/*.gguf
+results/
+tests/*_results.json

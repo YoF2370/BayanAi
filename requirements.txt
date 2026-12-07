@@ -13,3 +13,4 @@ edge-tts==7.3.1
 vosk==0.3.45
 kokoro-onnx==0.4.7
 PyYAML==6.0.3
+llama-cpp-python==0.3.38
